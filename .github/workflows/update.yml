@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+# Copies the formula of the newest krapfli release into this tap after verifying who built it.
+name: update
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  SOURCE: ymeadows/krapfli
+
+jobs:
+  check:
+    name: verify and test the new formula
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.fetch.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the newest formula
+        id: fetch
+        run: |
+          tag="$(gh release view --repo "$SOURCE" --json tagName --jq .tagName)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag: $tag"; exit 1; }
+          if grep -qxF "  version \"${tag#v}\"" Formula/krapfli.rb 2>/dev/null; then
+            echo "The formula is already at $tag"
+            exit 0
+          fi
+          if ! gh release view "$tag" --repo "$SOURCE" --json assets --jq '.assets[].name' | grep -xF krapfli.rb; then
+            echo "$tag has no formula"
+            exit 0
+          fi
+          mkdir -p new
+          gh release download "$tag" --repo "$SOURCE" --pattern krapfli.rb --dir new
+          gh attestation verify new/krapfli.rb --repo "$SOURCE" \
+            --signer-workflow "$SOURCE/.github/workflows/build.yml" \
+            --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Install it and run its test
+        if: steps.fetch.outputs.tag != ''
+        run: |
+          brew tap-new --no-git local/check
+          cp new/krapfli.rb "$(brew --repository local/check)/Formula/"
+          brew style local/check
+          brew install local/check/krapfli
+          brew test local/check/krapfli
+
+  commit:
+    name: commit the new formula
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit the formula
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Verify again and commit
+        run: |
+          gh release download "$TAG" --repo "$SOURCE" --pattern krapfli.rb
+          gh attestation verify krapfli.rb --repo "$SOURCE" \
+            --signer-workflow "$SOURCE/.github/workflows/build.yml" \
+            --source-ref "refs/tags/$TAG" --deny-self-hosted-runners
+          # The contents API makes a commit that GitHub signs, and needs no git credentials.
+          path="repos/$GITHUB_REPOSITORY/contents/Formula/krapfli.rb"
+          args=(-f "message=krapfli ${TAG#v}" -f "content=$(base64 -w0 krapfli.rb)")
+          if sha="$(gh api "$path" --jq .sha 2>/dev/null)"; then args+=(-f "sha=$sha"); fi
+          gh api --method PUT "$path" "${args[@]}" --jq .commit.html_url
